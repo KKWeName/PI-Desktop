@@ -37,10 +37,14 @@ jobs:
         shell: bash
         run: |
           node --input-type=module - <<'NODE'
-          import { readFileSync, appendFileSync } from 'node:fs';
-          const v = JSON.parse(readFileSync('apps/desktop/package.json', 'utf8')).version;
+          import { readFileSync, appendFileSync, writeFileSync } from 'node:fs';
+          const manifest = 'apps/desktop/package.json';
+          const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
+          const v = pkg.version;
           if (!/^\d+\.\d+\.\d+-fix\.\d+$/.test(v)) throw Error('Expected a fix prerelease');
           if (!readFileSync('packages/shared/src/protocol.ts', 'utf8').includes(`APP_VERSION = "${v}"`)) throw Error('About version mismatch');
+          pkg.build.extraMetadata.piDistribution = 'zip';
+          writeFileSync(manifest, JSON.stringify(pkg, null, 2) + '\n');
           appendFileSync(process.env.GITHUB_OUTPUT, `name=PI-Desktop-${v}-windows-x64\n`);
           NODE
       - run: pnpm install --frozen-lockfile
@@ -50,7 +54,7 @@ jobs:
       - run: pnpm --filter '@pi-desktop/desktop' build
       - name: Package x64 without an installer or automatic publishing
         working-directory: apps/desktop
-        run: pnpm exec electron-builder --win dir --x64 --publish never -c.extraMetadata.piDistribution=zip
+        run: pnpm exec electron-builder --win dir --x64 --publish never
       - name: Verify packaged components and cross-session admission
         shell: pwsh
         run: |
