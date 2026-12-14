@@ -1,5 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+import { ErrorCodes } from "@pi-desktop/shared";
+import type { ClassifiedAgentError } from "./agent-errors.js";
 
 export const MAX_MUTATION_RECOVERY_FAILURES = 3;
 export const BASH_PATCH_FAILURE_KEY = "__bash_patch_command__";
@@ -409,4 +411,69 @@ export function mutationTerminationMessage(
   return kind === "edit"
     ? `Stopped after ${MAX_MUTATION_RECOVERY_FAILURES} failed Edit attempts on ${target}.${lastError} ${recovery}`
     : `Stopped after ${MAX_MUTATION_RECOVERY_FAILURES} failed patch commands.${lastError} ${recovery}`;
+}
+
+// Limit model-issued calls, not RPC attempts. A new call needs fresh admission
+// (and may need a new single-use ticket); the runtime never replays it.
+const MAX_HOST_REJECTIONS = 5;
+const HOST_BUSY_HINT = "Host busy: this call was not admitted and did not run. Retry later if needed.";
+
+/** One parent prompt or delegate run. Only admitted writes affect mutation history. */
+export class ToolRecovery {
+  private hostRejections = 0;
+  private mutations = new Map<string, { failures: number; graces: Set<string> }>();
+
+  record(
+    toolName: string,
+    params: Record<string, unknown> | undefined,
+    mutationPath: string | undefined,
+    result: { ok: boolean; denied?: boolean; errorCode?: string },
+  ): { hint?: string; termination?: ClassifiedAgentError } {
+    if (!result.ok && result.denied === true) return {};
+    const code = result.errorCode;
+    if (!result.ok && code === ErrorCodes.HOST_OVERLOADED) {
+      // Count across targets so switching tools or paths cannot evade the bound.
+      if (++this.hostRejections < MAX_HOST_REJECTIONS) return { hint: HOST_BUSY_HINT };
+      return {
+        hint: HOST_BUSY_HINT,
+        termination: {
+          code, message: HOST_BUSY_HINT, retriable: true,
+          details: { origin: "host", recovery: HOST_BUSY_HINT },
+        },
+      };
+    }
+
+    const patch = toolName === "Bash" && isPatchCommand(params?.command);
+    const key = patch ? BASH_PATCH_FAILURE_KEY : mutationPath;
+    if (!key) return {};
+    if (result.ok) {
+      // A landed Edit or Write clears both strikes and per-code graces.
+      this.mutations.delete(key);
+      return {};
+    }
+    const path = toolName === "Edit" && typeof params?.path === "string" ? params.path : undefined;
+    if (!patch && !path) return {};
+    let history = this.mutations.get(key);
+    if (!history) {
+      history = { failures: 0, graces: new Set() };
+      this.mutations.set(key, history);
+    }
+    if (code && RECOVERABLE_MUTATION_ERROR_CODES.has(code) && !history.graces.has(code)) {
+      history.graces.add(code);
+      return {};
+    }
+    if (++history.failures < MAX_MUTATION_RECOVERY_FAILURES) return {};
+    const kind = patch ? "patch-command" : "edit";
+    return {
+      termination: {
+        code: ErrorCodes.MUTATION_RETRY_BUDGET_EXHAUSTED,
+        message: mutationTerminationMessage(kind, path ?? "the patch command", code),
+        retriable: true,
+        details: {
+          kind, ...(code ? { lastErrorCode: code } : {}),
+          recovery: mutationTerminationAdvice(kind, code),
+        },
+      },
+    };
+  }
 }

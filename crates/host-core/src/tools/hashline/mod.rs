@@ -126,18 +126,39 @@ pub fn record_write(
     );
 }
 
-pub fn record_grep_file(
+pub(super) fn record_grep_file(
     ctx: Option<&HashlineContext<'_>>,
     canonical_path: &Path,
     display_path: &str,
     matched_lines: Option<&[u64]>,
-) -> Option<(String, String)> {
-    let bytes = std::fs::read(canonical_path).ok()?;
+    budget: &super::SearchBudget,
+) -> Result<Option<(String, String)>, ToolError> {
+    use std::io::Read;
+
+    budget.check()?;
+    let Ok(mut input) = std::fs::File::open(canonical_path) else {
+        return Ok(None);
+    };
+    // A clipped hit can refer to a very large file. Never mint a whole-file
+    // anchor from a prefix if cancellation or a read failure interrupts us.
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        budget.check()?;
+        match input.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(None),
+        }
+    }
     if looks_binary_bytes(&bytes) {
-        return None;
+        return Ok(None);
     }
     let file = normalize_file(&bytes);
+    budget.check()?;
     let tag = tag_of_lf_text(&file.text);
+    budget.check()?;
     if let Some(ctx) = ctx {
         let seen = match matched_lines {
             Some(lines) => Some(lines.iter().map(|n| *n as u32).collect()),
@@ -151,7 +172,7 @@ pub fn record_grep_file(
             seen,
         );
     }
-    Some((display_path.to_string(), tag))
+    Ok(Some((display_path.to_string(), tag)))
 }
 
 pub fn attach_tags(mut out: Value, tags: Map<String, Value>) -> Value {

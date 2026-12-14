@@ -424,3 +424,89 @@ async fn cancelled_queue_entries_release_resources_and_do_not_starve_writers() {
     assert_eq!(budget.snapshot().active, 0);
     assert_eq!(budget.snapshot().queued, 0);
 }
+
+#[tokio::test]
+async fn targeted_grep_spares_other_writes_but_yields_to_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a"), "before").unwrap();
+    std::fs::write(root.join("b"), "other").unwrap();
+    std::fs::hard_link(root.join("a"), root.join("alias")).unwrap();
+    let claims = |name, path: &str| {
+        FileResources::resolve(
+            Some(root),
+            &ContainedRoots::new(),
+            name,
+            &json!({"path": path}),
+            false,
+        )
+    };
+    let budget = ToolBudget::new();
+    let grep = budget
+        .acquire_files("a", "Grep", false, claims("Grep", "a"), None)
+        .await
+        .unwrap();
+    let other = budget
+        .acquire_files("b", "Write", false, claims("Write", "b"), None)
+        .await
+        .unwrap();
+    drop(other);
+    assert!(!grep.search_yield_requested());
+    let mut alias =
+        Box::pin(budget.acquire_files("c", "Edit", false, claims("Edit", "alias"), None));
+    pending(alias.as_mut()).await;
+    assert!(grep.search_yield_requested());
+    drop(alias);
+    assert!(!grep.search_yield_requested());
+    drop(grep);
+}
+
+#[tokio::test]
+async fn directory_search_yields_without_releasing_the_lease_early() {
+    for name in ["Glob", "Grep"] {
+        let budget = ToolBudget::new();
+        let root = tempfile::tempdir().unwrap();
+        let claims = FileResources::resolve(
+            Some(root.path()),
+            &ContainedRoots::new(),
+            name,
+            &json!({"path":"."}),
+            false,
+        );
+        let search = budget
+            .acquire_files("a", name, false, claims, None)
+            .await
+            .unwrap();
+        let mut writer =
+            Box::pin(budget.acquire_files("b", "Write", false, FileResources::fence(true), None));
+        pending(writer.as_mut()).await;
+        assert!(search.search_yield_requested());
+        drop(search);
+        let write = ready(writer.as_mut()).await.unwrap();
+        assert_eq!(write.initial_wait_reason, "resource");
+        drop(write);
+        assert_eq!(budget.snapshot().active, 0);
+    }
+}
+
+#[tokio::test]
+async fn local_search_limits_reserve_interactive_read_slots() {
+    let budget = ToolBudget::new();
+    let search =
+        |session| budget.acquire_files(session, "Grep", false, FileResources::fence(false), None);
+    let mut running = Vec::new();
+    for session in ["a", "a", "b", "b"] {
+        running.push(ready(Box::pin(search(session)).as_mut()).await.unwrap());
+    }
+    let mut fifth = Box::pin(search("c"));
+    pending(fifth.as_mut()).await;
+    let read = budget
+        .acquire_files("c", "Read", false, FileResources::fence(false), None)
+        .await
+        .unwrap();
+    drop(read);
+    drop(running.pop());
+    drop(ready(fifth.as_mut()).await.unwrap());
+    drop(running);
+    assert_eq!(budget.snapshot().active, 0);
+}

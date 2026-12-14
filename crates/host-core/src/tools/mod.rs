@@ -31,11 +31,13 @@ pub mod ignore_rules;
 mod image_dimensions;
 #[cfg(any(unix, test))]
 mod process_group;
+mod search_budget;
 pub mod shell;
 #[cfg(windows)]
 mod windows_process_tree;
 
 pub use hashline::{HashlineContext, HashlineStore};
+use search_budget::SearchBudget;
 
 /// Ceiling on what the streaming capture retains per stream.
 ///
@@ -1007,7 +1009,11 @@ impl<R: BufRead> LineReader<R> {
 
     /// Next line with its trailing newline (and CR) stripped, clipped to
     /// `max_chars`. `Ok(None)` marks end of input.
-    fn next_line(&mut self, max_chars: usize) -> std::io::Result<Option<ScannedLine>> {
+    fn next_line(
+        &mut self,
+        max_chars: usize,
+        budget: &SearchBudget,
+    ) -> Result<Option<ScannedLine>, hashline::ToolError> {
         // Cap the raw read at the widest UTF-8 encoding of the char budget so
         // the char clip below never has to split a multi-byte sequence.
         let max_bytes = max_chars.saturating_mul(4);
@@ -1015,10 +1021,13 @@ impl<R: BufRead> LineReader<R> {
         let mut clipped = false;
         let mut saw_input = false;
         loop {
+            // Check every buffer, even when discarding a huge clipped tail.
+            budget.check()?;
             let chunk = match self.reader.fill_buf() {
                 Ok(chunk) => chunk,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                // Preserve partial matches on a mid-file read error.
+                Err(_) => return Ok(None),
             };
             if chunk.is_empty() {
                 break;
@@ -1199,6 +1208,9 @@ async fn run_file_tool(
     let hashline = hashline.map(|ctx| (ctx.session_id.to_string(), ctx.store.clone()));
     #[cfg(test)]
     let test_rg = grep_rg::current_test_rg();
+    let (_cancel_on_drop, search) = matches!(tool_name.as_str(), "Glob" | "Grep")
+        .then(|| SearchBudget::new(lease.as_ref().map(|(permit, _)| permit.clone())))
+        .unzip();
     tokio::task::spawn_blocking(move || {
         // Dropping the transport future does not stop this closure. It must
         // retain the lease until the actual filesystem body has returned.
@@ -1208,6 +1220,9 @@ async fn run_file_tool(
             workspace.as_deref(),
             args.get("path").and_then(Value::as_str),
         );
+        if let Some(budget) = &search {
+            budget.check()?;
+        }
         if let Some((_, resources)) = &_file_lease {
             resources
                 .validate(
@@ -1232,9 +1247,26 @@ async fn run_file_tool(
         match tool_name.as_str() {
             "Read" => tool_read(workspace, roots, args, allow_external_paths, hashline)
                 .map_err(Into::into),
-            "Glob" => tool_glob(workspace, roots, args, allow_external_paths).map_err(Into::into),
-            "Grep" => tool_grep(workspace, roots, args, allow_external_paths, hashline)
-                .map_err(Into::into),
+            "Glob" | "Grep" => {
+                let budget = search
+                    .as_ref()
+                    .expect("search tool has an execution budget");
+                budget.check()?;
+                let result = if tool_name == "Glob" {
+                    tool_glob(workspace, roots, args, allow_external_paths, budget)
+                } else {
+                    tool_grep(
+                        workspace,
+                        roots,
+                        args,
+                        allow_external_paths,
+                        hashline,
+                        budget,
+                    )
+                };
+                budget.check()?;
+                result
+            }
             "Write" => tool_write(workspace, roots, args, allow_external_paths, hashline)
                 .map_err(Into::into),
             // "Edit": the caller routes only these five file tools here.
@@ -2051,19 +2083,21 @@ fn candidate_files(
     scoped: bool,
     include: Option<&globset::GlobSet>,
     max_files: usize,
-) -> (Vec<PathBuf>, bool) {
+    budget: &SearchBudget,
+) -> Result<(Vec<PathBuf>, bool), hashline::ToolError> {
+    budget.check()?;
     if search_root.is_file() {
         if ignore_rules::is_sensitive_path(search_root) {
-            return (Vec::new(), false);
+            return Ok((Vec::new(), false));
         }
         let relative = search_root
             .file_name()
             .map(Path::new)
             .unwrap_or(search_root);
         if include.is_some_and(|set| !glob_matches(set, relative)) {
-            return (Vec::new(), false);
+            return Ok((Vec::new(), false));
         }
-        return (vec![search_root.to_path_buf()], false);
+        return Ok((vec![search_root.to_path_buf()], false));
     }
 
     let mut walker = WalkBuilder::new(search_root);
@@ -2074,7 +2108,9 @@ fn candidate_files(
     ignore_rules::configure_walker(&mut walker, ignore_root, scoped);
     let mut candidates: Vec<(PathBuf, SystemTime)> = Vec::new();
     let mut capped = false;
-    for entry in walker.build().flatten() {
+    for entry in walker.build() {
+        budget.check()?;
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -2099,11 +2135,13 @@ fn candidate_files(
     // Most recently touched first: the file someone just edited is far more
     // likely to be the one the question is about than an alphabetically early
     // one, so a capped result keeps the useful half.
+    budget.check()?;
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    (
+    budget.check()?;
+    Ok((
         candidates.into_iter().map(|(path, _)| path).collect(),
         capped,
-    )
+    ))
 }
 
 fn tool_glob(
@@ -2111,7 +2149,8 @@ fn tool_glob(
     roots: &ContainedRoots,
     args: &Value,
     allow_external_paths: bool,
-) -> Result<Value, (String, String)> {
+    budget: &SearchBudget,
+) -> Result<Value, hashline::ToolError> {
     let root = require_workspace(workspace)?;
     let pattern = args
         .get("pattern")
@@ -2143,10 +2182,12 @@ fn tool_glob(
         scoped,
         Some(&set),
         GLOB_MAX_LIMIT * 8,
-    );
+        budget,
+    )?;
     let mut matches: Vec<String> = Vec::new();
     let mut bytes = 0_usize;
     for path in &files {
+        budget.check()?;
         if matches.len() >= limit {
             truncated = true;
             break;
@@ -2160,6 +2201,7 @@ fn tool_glob(
         matches.push(shown);
     }
 
+    budget.check()?;
     let mut out = json!({
         "matches": matches,
         "count": matches.len(),
@@ -2179,12 +2221,13 @@ fn tool_grep(
     args: &Value,
     allow_external_paths: bool,
     hashline: Option<&HashlineContext<'_>>,
-) -> Result<Value, (String, String)> {
+    budget: &SearchBudget,
+) -> Result<Value, hashline::ToolError> {
     let root = require_workspace(workspace)?;
     let pattern = args
         .get("pattern")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| ("INVALID_ARGUMENT".into(), "pattern required".into()))?;
+        .ok_or_else(|| hashline::ToolError::new("INVALID_ARGUMENT", "pattern required"))?;
     let re = RegexBuilder::new(pattern)
         .case_insensitive(
             args.get("caseInsensitive")
@@ -2192,7 +2235,7 @@ fn tool_grep(
                 .unwrap_or(false),
         )
         .build()
-        .map_err(|e| ("INVALID_ARGUMENT".into(), e.to_string()))?;
+        .map_err(|e| hashline::ToolError::new("INVALID_ARGUMENT", e.to_string()))?;
     let (search_dir, root_kind, scoped) = search_root(
         root,
         roots,
@@ -2213,8 +2256,8 @@ fn tool_grep(
         None => "content",
     };
     if !matches!(mode, "content" | "filesWithMatches" | "count") {
-        return Err((
-            "INVALID_ARGUMENT".into(),
+        return Err(hashline::ToolError::new(
+            "INVALID_ARGUMENT",
             format!("unknown outputMode: {mode} (content | filesWithMatches | count)"),
         ));
     }
@@ -2244,6 +2287,7 @@ fn tool_grep(
     // The result shape, budgets, newest-first order, and scoped-ignore rule
     // stay host-defined; a missing or failing binary falls through.
     if let Some(value) = grep_rg::try_system_rg(grep_rg::SystemGrep {
+        budget,
         pattern,
         search_dir: &search_dir,
         workspace_root: root,
@@ -2254,15 +2298,16 @@ fn tool_grep(
         mode,
         case_insensitive,
         head_limit,
-    }) {
-        return Ok(mint_grep_tags(
+    })? {
+        return mint_grep_tags(
             root,
             roots,
             allow_external_paths,
             mode,
             value,
             hashline,
-        ));
+            budget,
+        );
     }
 
     let (files, mut truncated) = candidate_files(
@@ -2271,7 +2316,8 @@ fn tool_grep(
         scoped,
         include.as_ref(),
         GREP_MAX_CANDIDATE_FILES,
-    );
+        budget,
+    )?;
 
     let mut hits: Vec<Value> = Vec::new();
     let mut counts: Vec<Value> = Vec::new();
@@ -2280,6 +2326,7 @@ fn tool_grep(
     let mut clipped_lines = 0_usize;
     let mut bytes = 0_usize;
     'files: for path in &files {
+        budget.check()?;
         let Ok(mut reader) = LineReader::open(path) else {
             continue;
         };
@@ -2293,7 +2340,7 @@ fn tool_grep(
         let mut file_matches = 0_usize;
         // A read error mid-file is treated as end of file: partial matches from
         // what was readable beat dropping the file entirely.
-        while let Ok(Some(line)) = reader.next_line(MAX_LINE_CHARS) {
+        while let Some(line) = reader.next_line(MAX_LINE_CHARS, budget)? {
             line_no += 1;
             if !re.is_match(&line.text) {
                 continue;
@@ -2335,7 +2382,8 @@ fn tool_grep(
         }
     }
 
-    Ok(mint_grep_tags(
+    budget.check()?;
+    mint_grep_tags(
         root,
         roots,
         allow_external_paths,
@@ -2350,7 +2398,8 @@ fn tool_grep(
             truncated,
         ),
         hashline,
-    ))
+        budget,
+    )
 }
 
 pub(super) fn grep_output(
@@ -2405,13 +2454,15 @@ fn mint_grep_tags(
     mode: &str,
     out: Value,
     hashline: Option<&HashlineContext<'_>>,
-) -> Value {
+    budget: &SearchBudget,
+) -> Result<Value, hashline::ToolError> {
     use std::collections::BTreeMap;
     let mut per_file: BTreeMap<String, Option<Vec<u64>>> = BTreeMap::new();
     match mode {
         "content" => {
             if let Some(matches) = out.get("matches").and_then(|v| v.as_array()) {
                 for hit in matches {
+                    budget.check()?;
                     let Some(path) = hit.get("path").and_then(|v| v.as_str()) else {
                         continue;
                     };
@@ -2428,6 +2479,7 @@ fn mint_grep_tags(
         "filesWithMatches" => {
             if let Some(files) = out.get("files").and_then(|v| v.as_array()) {
                 for file in files {
+                    budget.check()?;
                     if let Some(path) = file.as_str() {
                         per_file.insert(path.to_string(), Some(Vec::new()));
                     }
@@ -2437,6 +2489,7 @@ fn mint_grep_tags(
         "count" => {
             if let Some(counts) = out.get("counts").and_then(|v| v.as_array()) {
                 for row in counts {
+                    budget.check()?;
                     if let Some(path) = row.get("path").and_then(|v| v.as_str()) {
                         per_file.insert(path.to_string(), Some(Vec::new()));
                     }
@@ -2447,6 +2500,7 @@ fn mint_grep_tags(
     }
     let mut tags = serde_json::Map::new();
     for (display, lines) in per_file {
+        budget.check()?;
         let Ok((resolved, _)) =
             resolve_tool_path_with_external(root, roots, &display, allow_external_paths)
         else {
@@ -2454,12 +2508,13 @@ fn mint_grep_tags(
         };
         let matched = lines.as_deref();
         if let Some((path, tag)) =
-            hashline::record_grep_file(hashline, &resolved, &display, matched)
+            hashline::record_grep_file(hashline, &resolved, &display, matched, budget)?
         {
             tags.insert(path, json!(tag));
         }
     }
-    hashline::attach_tags(out, tags)
+    budget.check()?;
+    Ok(hashline::attach_tags(out, tags))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4649,6 +4704,147 @@ mod tests {
             std::fs::set_permissions(&path, perms).unwrap();
             path
         }
+    }
+
+    #[tokio::test]
+    async fn silent_rg_yields_to_a_conflicting_write_after_grace() {
+        exercise_silent_rg(false).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_grep_waiter_reaps_silent_rg_without_a_writer() {
+        exercise_silent_rg(true).await;
+    }
+
+    async fn exercise_silent_rg(cancel: bool) {
+        use crate::file_resources::FileResources;
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        use tokio::time::{sleep, timeout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Some(dir.path());
+        std::fs::write(dir.path().join("target"), "needle").unwrap();
+        let fake = tempfile::tempdir().unwrap();
+        let rg = write_fake_rg(
+            fake.path(),
+            if cfg!(windows) {
+                "@echo off\npowershell.exe -NoProfile -NonInteractive -Command \"Set-Content -Encoding ascii -Path started -Value $PID; Start-Sleep -Seconds 30\"\n"
+            } else {
+                "echo $$ >started\nexec sleep 30\n"
+            },
+        );
+        let _guard = grep_rg::install_test_rg(rg);
+        let scheduler = crate::tool_budget::ToolBudget::new();
+        let roots = ContainedRoots::new();
+        let args = json!({"pattern": "needle"});
+        let resources = FileResources::resolve(root, &roots, "Grep", &args, false);
+        let permit = scheduler
+            .acquire_files("search", "Grep", false, resources.clone(), None)
+            .await
+            .unwrap();
+        let mut execution = Box::pin(execute_tool_with_file_lease(
+            root,
+            None,
+            "Grep",
+            &args,
+            ToolExecutionOptions {
+                timeout_ms: None,
+                bash_options: None,
+                allow_external_paths: false,
+                hashline: None,
+                visualization_root: None,
+            },
+            Some(Arc::new(permit)),
+            Some(resources),
+        ));
+        let started = Instant::now();
+        poll_fn(|cx| {
+            assert!(execution.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let bound = Duration::from_secs(5);
+        timeout(bound, async {
+            while !std::fs::read_to_string(dir.path().join("started"))
+                .is_ok_and(|s| s.ends_with('\n'))
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fake rg did not start");
+        assert_eq!(scheduler.snapshot().active, 1);
+        if cancel {
+            drop(execution);
+            timeout(bound, async {
+                while scheduler.snapshot().active != 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cancelled Grep retained its lease");
+        } else {
+            let resources =
+                FileResources::resolve(root, &roots, "Write", &json!({"path": "target"}), false);
+            let mut write =
+                Box::pin(scheduler.acquire_files("writer", "Write", false, resources, None));
+            poll_fn(|cx| {
+                assert!(write.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let result = timeout(bound, execution).await.expect("Grep did not yield");
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            assert!(!result.ok, "unexpected fallback: {:?}", result.content);
+            assert_eq!(result.content["truncated"], true);
+            assert!(result.content["error"]
+                .as_str()
+                .unwrap()
+                .contains("conflicting write"));
+            drop(timeout(bound, write).await.unwrap().unwrap());
+        }
+        #[cfg(unix)]
+        {
+            let pid = std::fs::read_to_string(dir.path().join("started")).unwrap();
+            assert!(!process_group::signal(pid.trim().parse().unwrap(), 0).unwrap());
+        }
+        assert_eq!(scheduler.snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_unterminated_rg_output_does_not_restart_as_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("target"), "needle").unwrap();
+        std::fs::write(
+            dir.path().join("oversized"),
+            vec![b'x'; 8 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+        let fake = tempfile::tempdir().unwrap();
+        let rg = write_fake_rg(
+            fake.path(),
+            if cfg!(windows) {
+                "@echo off\ntype oversized\n"
+            } else {
+                "cat oversized\n"
+            },
+        );
+        let _guard = grep_rg::install_test_rg(rg);
+        let result = execute_tool(
+            Some(dir.path()),
+            None,
+            "Grep",
+            &json!({ "pattern": "needle" }),
+            5_000,
+        )
+        .await;
+        assert!(!result.ok, "unexpected fallback: {:?}", result.content);
+        assert_eq!(result.content["truncated"], true);
+        assert!(result.content["error"]
+            .as_str()
+            .unwrap()
+            .contains("output limit"));
     }
 
     #[tokio::test]

@@ -372,7 +372,8 @@ async fn timeout_removes_only_its_queue_entry_and_preserves_running_capacity() {
         .acquire_with_timeout("timed-out", "Bash", false, Duration::ZERO)
         .await;
     match result {
-        Err(error @ AdmissionError::QueueWaitTimeout) => {
+        Err(error @ AdmissionError::QueueWaitTimeout { .. }) => {
+            assert_eq!(error.wait_reason(), "capacity");
             assert_eq!(error.code(), "HOST_OVERLOADED");
         }
         _ => panic!("exhausted capacity must time out without admission"),

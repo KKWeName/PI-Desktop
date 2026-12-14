@@ -1,10 +1,6 @@
 import { appendLocalFileReferenceContext } from "@pi-desktop/shared";
 import { buildJobTools } from "./background-job-tools.js";
-import {
-  MAX_MUTATION_RECOVERY_FAILURES, BASH_PATCH_FAILURE_KEY,
-  RECOVERABLE_MUTATION_ERROR_CODES, mutationFailureKey, isPatchCommand,
-  mutationTerminationAdvice, mutationTerminationMessage,
-} from "./mutation-recovery.js";
+import { mutationFailureKey, ToolRecovery } from "./mutation-recovery.js";
 import { DESKTOP_AGENT_IDENTITY } from "./agent-identity.js";
 import { resolveMcpToolSelection } from "./mcp-tool-selection.js";
 import { concreteResponseModel } from "./response-model.js";
@@ -142,7 +138,7 @@ import {
 import { createStreamCoalescer, type StreamCoalescer } from "./stream-coalescer.js";
 import { checkGenUiFragment, genUiFragmentCheckNote, isGenUiFragmentPath } from "./gen-ui-fragment-check.js";
 import type { RuntimeHost } from "./host-client.js";
-import { classifyAgentError } from "./agent-errors.js";
+import { classifyAgentError, type ClassifiedAgentError } from "./agent-errors.js";
 import {
   captureAssistantProviderReplay,
   restoreAssistantProviderReplay,
@@ -2028,20 +2024,13 @@ export class DesktopAgentRuntime {
   /** Host failures need to reach pi-agent-core's tool error channel without
    * discarding the structured diagnostics returned in `details`. */
   private failedHostToolCalls = new Set<string>();
-  /** Per-prompt mutation failures provide one recovery attempt, then stop. */
-  private mutationFailureCounts = new Map<string, number>();
-  /** `<failure key> <error code>` pairs that already spent their free retry. */
-  private mutationRecoveryGraces = new Set<string>();
-  /** Tool-call ownership keeps concurrent delegates' mutation budgets apart. */
+  /** Parent prompts and live delegates have independent recovery budgets. */
+  private toolRecovery = new Map<string, ToolRecovery>();
   private mutationOwners = new Map<string, string>();
   /** Why the recovery guard ended the turn, pending its visible error row. */
-  private pendingMutationTermination?: {
-    kind: "edit" | "patch-command";
-    target: string;
-    lastErrorCode?: string;
-  };
+  private pendingToolTermination?: ClassifiedAgentError;
   private terminatingToolCalls = new Set<string>();
-  private delegateMutationTerminations = new Map<string, { code: string; message: string }>();
+  private delegateToolTerminations = new Map<string, { code: string; message: string }>();
   private fullEntries: MessageEntry[];
   private readonly uniqueToolCalls: ReturnType<typeof createToolCallIdentity>;
   private readonly systemJournal = new SystemTranscriptJournal();
@@ -2569,7 +2558,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     return composed;
   }
   /**
-   * Host failures and mutation-failure termination are recorded per tool-call
+   * Host failures and tool recovery termination are recorded per tool-call
    * id while the call runs; this is where they reach pi's tool-error channel.
    * Subagents reuse it so a delegate's host failure behaves like the parent's.
    */
@@ -2578,8 +2567,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
   }: AfterToolCallContext): SubagentToolOutcome | undefined {
     const terminate = this.terminatingToolCalls.delete(toolCall.id);
     const failed = this.failedHostToolCalls.delete(toolCall.id);
-    const error = this.delegateMutationTerminations.get(toolCall.id);
-    this.delegateMutationTerminations.delete(toolCall.id);
+    const error = this.delegateToolTerminations.get(toolCall.id);
+    this.delegateToolTerminations.delete(toolCall.id);
     if (!failed) return terminate ? { terminate: true } : undefined;
     return {
       isError: true,
@@ -3723,6 +3712,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         let executionError: unknown;
         let executionFailed = false;
         try {
+          const fileBatchTicket = this.batchPlanner.ticket(toolCallId);
           const execution = this.host.call<{
               ok: boolean;
               content: unknown;
@@ -3735,7 +3725,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               toolCallId,
               toolName,
               args: params,
-              ...(this.batchPlanner.ticket(toolCallId) ? { fileBatchTicket: this.batchPlanner.ticket(toolCallId) } : {}),
+              ...(fileBatchTicket ? { fileBatchTicket } : {}),
               mode: this.mode,
               // A staged mode's `run` exit gate (ADR mode-definitions): the
               // Host checks the command against the snapshot and records the
@@ -3832,101 +3822,22 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         if (executionFailed) throw executionError;
         if (!result) throw new Error("tool execution returned no result");
         const recordParams = isRecord(params) ? params : undefined;
-        const failedToolExecution = !result.ok && result.denied !== true;
-        const failedEditPath =
-          toolName === "Edit" &&
-          failedToolExecution &&
-          typeof recordParams?.path === "string"
-            ? recordParams.path
-            : undefined;
-        const failedPatchCommand =
-          toolName === "Bash" &&
-          failedToolExecution &&
-          isPatchCommand(recordParams?.command);
-        const mutationOwner = this.mutationOwners.get(toolCallId);
-        const targetKey = failedEditPath
-          ? mutationPath
-          : failedPatchCommand
-            ? BASH_PATCH_FAILURE_KEY
-            : undefined;
-        const failureKey = targetKey
-          ? `${mutationOwner ?? "parent"}\0${targetKey}`
-          : undefined;
-        const mutationFailureKind = failedEditPath
-          ? "edit"
-          : failedPatchCommand
-            ? "patch-command"
-            : undefined;
-        // A recoverable code is forgiven once per path, not once per call: a
-        // stale tag followed by unseen lines is two different honest failures,
-        // while the same code twice on the same path is a model that ignored
-        // what the first error told it.
-        const graceKey =
-          failureKey !== undefined &&
-          typeof result.errorCode === "string" &&
-          RECOVERABLE_MUTATION_ERROR_CODES.has(result.errorCode)
-            ? `${failureKey} ${result.errorCode}`
-            : undefined;
-        const grantedRecoveryGrace =
-          graceKey !== undefined && !this.mutationRecoveryGraces.has(graceKey);
-        if (graceKey !== undefined && grantedRecoveryGrace) {
-          this.mutationRecoveryGraces.add(graceKey);
+        const delegate = this.mutationOwners.get(toolCallId);
+        const owner = delegate ?? "parent";
+        let recovery = this.toolRecovery.get(owner);
+        if (!recovery) {
+          recovery = new ToolRecovery();
+          this.toolRecovery.set(owner, recovery);
         }
-        const mutationFailureAttempt =
-          failureKey && !grantedRecoveryGrace
-            ? (this.mutationFailureCounts.get(failureKey) ?? 0) + 1
-            : undefined;
-        const terminateAfterMutationFailure =
-          mutationFailureAttempt !== undefined &&
-          mutationFailureAttempt >= MAX_MUTATION_RECOVERY_FAILURES;
-        if (failureKey && mutationFailureAttempt !== undefined) {
-          this.mutationFailureCounts.set(failureKey, mutationFailureAttempt);
-        }
-        // The guard counts consecutive failures. A write that landed is
-        // progress, so it clears that path's history instead of leaving one
-        // stale strike to terminate the next unrelated failure.
-        if (!failureKey && result.ok) {
-          const succeededTarget =
-            PATH_MUTATING_TOOLS.has(toolName) && typeof recordParams?.path === "string"
-              ? mutationPath
-              : toolName === "Bash" && isPatchCommand(recordParams?.command)
-                ? BASH_PATCH_FAILURE_KEY
-                : undefined;
-          const succeededKey = succeededTarget
-            ? `${mutationOwner ?? "parent"}\0${succeededTarget}`
-            : undefined;
-          if (succeededKey !== undefined) {
-            this.mutationFailureCounts.delete(succeededKey);
-            for (const key of this.mutationRecoveryGraces) {
-              if (key.startsWith(`${succeededKey} `)) {
-                this.mutationRecoveryGraces.delete(key);
-              }
-            }
-          }
-        }
-        if (terminateAfterMutationFailure) {
+        const { hint, termination } = recovery.record(toolName, recordParams, mutationPath, result);
+        if (termination) {
           this.terminatingToolCalls.add(toolCallId);
-          // The loop stops after this batch, so nothing downstream would
-          // explain why. Hold the reason for agent_end to turn into a visible
-          // row instead of a turn that just ends.
-          if (!mutationOwner) {
-            this.pendingMutationTermination = {
-              kind: mutationFailureKind ?? "edit",
-              target: failedEditPath ?? "the patch command",
-              ...(typeof result.errorCode === "string"
-                ? { lastErrorCode: result.errorCode }
-                : {}),
-            };
+          if (delegate) {
+            const { code, message } = termination;
+            this.delegateToolTerminations.set(toolCallId, { code, message });
           } else {
-            const kind = mutationFailureKind ?? "edit";
-            this.delegateMutationTerminations.set(toolCallId, {
-              code: "MUTATION_RETRY_BUDGET_EXHAUSTED",
-              message: mutationTerminationMessage(
-                kind,
-                failedEditPath ?? "the patch command",
-                result.errorCode,
-              ),
-            });
+            // pi stops after the batch; agent_end must explain why.
+            this.pendingToolTermination = termination;
           }
         }
         const rawContent = result.content;
@@ -4017,6 +3928,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         } else {
           text = JSON.stringify(rawContent, null, 2);
         }
+        if (hint) text += `\n${hint}`;
         if (!result.ok) this.failedHostToolCalls.add(toolCallId);
         // A visualization fragment gets one cheap static check in its Write
         // result, so a broken card is fixed in one Edit instead of left blank.
@@ -4032,7 +3944,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         return {
           content: [{ type: "text", text }, ...imageBlocks],
           details,
-          ...(terminateAfterMutationFailure ? { terminate: true } : {}),
+          ...(termination ? { terminate: true } : {}),
           isError: result.isError === true || result.ok === false,
         };
       };
@@ -5529,7 +5441,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
       // its calls left behind rather than pinning those arguments for the session.
       for (const toolCallId of record.pendingToolCallIds ?? []) {
         this.delegateToolCalls.delete(toolCallId);
-        this.delegateMutationTerminations.delete(toolCallId);
+        this.delegateToolTerminations.delete(toolCallId);
       }
       record.pendingToolCallIds = undefined;
       this.publishDelegationSettlement(record);
@@ -5538,7 +5450,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         `[agent-runtime] delegation settlement side effect failed (session=${this.sessionId} delegation=${record.delegationId})\n`,
       );
     } finally {
-      this.clearMutationRecovery(record.delegationId);
+      this.toolRecovery.delete(record.delegationId);
       this.refreshDelegationWait();
       // The settlement reaches `TaskList` on its next read; nothing here may
       // touch the system prompt, which would invalidate the provider's prompt
@@ -6899,16 +6811,6 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     );
   }
 
-  private clearMutationRecovery(owner: string): void {
-    const prefix = `${owner}\0`;
-    for (const key of this.mutationFailureCounts.keys()) {
-      if (key.startsWith(prefix)) this.mutationFailureCounts.delete(key);
-    }
-    for (const key of this.mutationRecoveryGraces) {
-      if (key.startsWith(prefix)) this.mutationRecoveryGraces.delete(key);
-    }
-  }
-
   /**
    * Clear the per-run recovery state that every entry point driving the agent
    * loop must start from. Each recovery arms itself mid-run by setting a
@@ -6941,8 +6843,8 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.suppressProgressTurnRunEnd = false;
     this.providerRetryAbort?.abort();
     this.providerRetryAbort = undefined;
-    this.clearMutationRecovery("parent");
-    this.pendingMutationTermination = undefined;
+    this.toolRecovery.delete("parent");
+    this.pendingToolTermination = undefined;
     this.turnHadError = false;
   }
 
@@ -9140,7 +9042,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
         this.retainPendingSteering();
         this.autonomousExecution = false;
         this.clearAgentActivity();
-        this.reportMutationTermination();
+        this.reportToolTermination();
         this.emit({
           type: "agent_end",
           messageIds: [],
@@ -9158,31 +9060,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
    * learns the agent stopped on purpose, and the UI keeps its continue
    * affordance (spec 18-line-anchored-edit-contract §9.3).
    */
-  private reportMutationTermination(): void {
-    const termination = this.pendingMutationTermination;
-    if (!termination) return;
-    this.pendingMutationTermination = undefined;
-    const recovery = mutationTerminationAdvice(
-      termination.kind,
-      termination.lastErrorCode,
-    );
-    const message = mutationTerminationMessage(
-      termination.kind,
-      termination.target,
-      termination.lastErrorCode,
-    );
-    const error = {
-      code: "MUTATION_RETRY_BUDGET_EXHAUSTED",
-      message,
-      retriable: true,
-      details: {
-        kind: termination.kind,
-        ...(termination.lastErrorCode
-          ? { lastErrorCode: termination.lastErrorCode }
-          : {}),
-        recovery,
-      },
-    };
+  private reportToolTermination(): void {
+    const error = this.pendingToolTermination;
+    if (!error) return;
+    this.pendingToolTermination = undefined;
     this.terminateParentTurn();
     this.finalizeCurrentAssistant("error", error);
     this.emit({ type: "error", error });
@@ -9831,11 +9712,10 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
     this.delegationWaitTargets = undefined;
     this.pathInstructionClaims.clear();
     this.failedHostToolCalls.clear();
-    this.mutationFailureCounts.clear();
-    this.mutationRecoveryGraces.clear();
+    this.toolRecovery.clear();
     this.mutationOwners.clear();
-    this.delegateMutationTerminations.clear();
-    this.pendingMutationTermination = undefined;
+    this.delegateToolTerminations.clear();
+    this.pendingToolTermination = undefined;
     this.terminatingToolCalls.clear();
     this.delegateToolCalls.clear();
     this.appendedDelegationRowIds.clear();

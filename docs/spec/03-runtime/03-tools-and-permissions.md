@@ -46,7 +46,8 @@ independent batches/sessions, only active resource exclusion and queue fairness.
 |---|---|
 | Existing regular-file Read | shared object identity and resolved address |
 | Existing regular-file Write / ordinary Edit | exclusive object identity and resolved address |
-| Glob / Grep | shared across the Host file coordination domain |
+| Grep on a pinned regular file | shared object identity and resolved address, like Read |
+| Glob / directory or unscoped Grep | shared across the Host file coordination domain |
 | Missing target, unknown identity, unsupported filesystem | shared domain for a read; exclusive domain for a write |
 | Edit MV / REM or a named CUT/PUT register | exclusive domain |
 | Review rollback | exclusive domain, with the existing post-tool hash guard |
@@ -76,6 +77,19 @@ unready successors and source-predecessor bypass retain the DAG exceptions.
 The bounded admission wait still returns HOST_OVERLOADED after 30 seconds.
 Audit/debug diagnostics record total admission wait and its initial reason
 (source_order, resource or capacity); these are not disjoint duration segments.
+Rejection warnings include the tool call ID, admission wait, initial reason
+(or queue_full) and a snapshot of active and queued work. A Host rejection
+does not consume or reset the Edit recovery budget. Never replay a mutation
+automatically: a new invocation requires fresh admission.
+
+Local Grep/Glob share the read limits but use at most four slots globally
+and two per session. Traversal, rg and fallback share a cooperative 15-second
+execution budget. After one second of search runtime a conflicting queued
+writer can request an early stop. A stopped search reports a retryable,
+truncated error rather than successful empty results. Cancellation stops the
+search; the blocking worker retains its lease through child cleanup. These
+are checkpoints, not a guarantee that a blocking filesystem call can be
+interrupted. No permission, source order or alias checks are skipped.
 
 Identity/address is revalidated under the granted lease before review snapshots
 and in the actual blocking file task. A changed binding fails without writing

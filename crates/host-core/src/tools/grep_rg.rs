@@ -6,20 +6,25 @@
 //! Spawn failures and `rg` exit 2 fall back to the in-process searcher so a
 //! missing or broken install never changes the tool's public shape.
 
+use super::hashline::ToolError;
+use super::search_budget::{stopped, SearchBudget};
 use super::{clip_chars, display_tool_path, grep_output, BUDGET_SEARCH, MAX_LINE_CHARS};
 use crate::workspace::ToolRoot;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Cap on `rg --json` stdout so a pathological tree cannot fill host memory
 /// before we apply the Grep result budget.
 const RG_STDOUT_CAP: usize = 8 * 1024 * 1024;
+const POLL: Duration = Duration::from_millis(20);
 
-pub struct SystemGrep<'a> {
+pub(super) struct SystemGrep<'a> {
+    pub budget: &'a SearchBudget,
     pub pattern: &'a str,
     pub search_dir: &'a Path,
     pub workspace_root: &'a Path,
@@ -60,8 +65,13 @@ impl Drop for TestRgGuard {
     }
 }
 
-pub fn try_system_rg(req: SystemGrep<'_>) -> Option<Value> {
-    let rg = resolve_rg()?;
+/// Only an unavailable or broken backend returns Ok(None). A deliberate stop
+/// must never start another scan under the same lease.
+pub(super) fn try_system_rg(req: SystemGrep<'_>) -> Result<Option<Value>, ToolError> {
+    req.budget.check()?;
+    let Some(rg) = resolve_rg() else {
+        return Ok(None);
+    };
     grep_with_rg(&rg, req)
 }
 
@@ -83,7 +93,7 @@ fn resolve_rg() -> Option<PathBuf> {
     }
 }
 
-fn grep_with_rg(rg: &Path, req: SystemGrep<'_>) -> Option<Value> {
+fn grep_with_rg(rg: &Path, req: SystemGrep<'_>) -> Result<Option<Value>, ToolError> {
     let mut args: Vec<String> = vec!["--json".into(), "--no-config".into(), "--hidden".into()];
     // Per-file cap: content never needs more than headLimit hits from one file.
     // count mode needs the real per-file total, so it is left unbounded.
@@ -112,48 +122,107 @@ fn grep_with_rg(rg: &Path, req: SystemGrep<'_>) -> Option<Value> {
     args.push("--".into());
     args.push(req.search_dir.to_string_lossy().into_owned());
 
-    let mut child = Command::new(rg)
+    let mut command = Command::new(rg);
+    command
         .args(&args)
         // `--ignore-file` patterns are matched relative to the working
         // directory, so anchor it at the ignore root.
         .current_dir(req.ignore_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-    let mut raw = String::new();
-    let mut total = 0_usize;
-    let mut capped = false;
-    let mut parsed: BTreeMap<PathBuf, FileHits> = BTreeMap::new();
-    loop {
-        raw.clear();
-        match reader.read_line(&mut raw) {
-            Ok(0) => break,
-            Ok(n) => {
-                total = total.saturating_add(n);
-                if total > RG_STDOUT_CAP {
-                    capped = true;
-                    let _ = child.kill();
-                    break;
-                }
-                consume_rg_line(&raw, req.search_dir, &mut parsed);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                return None;
+        .stderr(Stdio::null());
+    let Some(output) = capture(&mut command, req.budget)? else {
+        return Ok(None);
+    };
+    let mut parsed = BTreeMap::new();
+    for line in output.split(|byte| *byte == b'\n') {
+        req.budget.check()?;
+        let Ok(raw) = std::str::from_utf8(line) else {
+            return Ok(None);
+        };
+        consume_rg_line(raw, req.search_dir, &mut parsed);
+    }
+    build_result(req, parsed).map(Some)
+}
+
+/// The owner is inside the reader scope so even an early return or unwind
+/// closes the writer before the scope joins a blocked pipe read.
+struct RunningRg(Option<Child>);
+
+impl Drop for RunningRg {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            // A wrapper may have passed stdout to its own child.
+            #[cfg(unix)]
+            let _ = super::process_group::signal(child.id(), libc::SIGKILL);
+            #[cfg(windows)]
+            let _ = super::terminate_windows_process_tree(child.id());
+            let _ = child.kill();
+            if let Err(error) = child.wait() {
+                tracing::warn!(%error, "failed to reap rg");
             }
         }
     }
-    let status = child.wait().ok()?;
-    // 0 = matches, 1 = no matches. Anything else is an rg failure: fall back.
-    if !status.success() && status.code() != Some(1) {
-        return None;
-    }
+}
 
-    Some(build_result(req, parsed, capped))
+fn read_output(stdout: impl Read) -> io::Result<Vec<u8>> {
+    // Bound the read itself, not just complete JSON lines. A single match
+    // (or a broken executable with no newlines) can exceed the entire cap.
+    let mut bytes = Vec::new();
+    stdout
+        .take(RG_STDOUT_CAP as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn capture(command: &mut Command, budget: &SearchBudget) -> Result<Option<Vec<u8>>, ToolError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    std::thread::scope(|scope| {
+        budget.check()?;
+        let Ok(child) = command.spawn() else {
+            return Ok(None);
+        };
+        let mut running = RunningRg(Some(child));
+        let child = running.0.as_mut().unwrap();
+        let Some(stdout) = child.stdout.take() else {
+            return Err(stopped("Could not capture rg output"));
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("rg-stdout".into())
+            .spawn_scoped(scope, move || {
+                let _ = tx.send(read_output(stdout));
+            })
+            .map_err(|_| stopped("Could not start the rg output reader"))?;
+        let bytes = loop {
+            budget.check()?;
+            match rx.recv_timeout(POLL) {
+                Ok(Ok(bytes)) => break bytes,
+                Err(RecvTimeoutError::Timeout) => continue,
+                _ => return Err(stopped("Could not read rg output")),
+            }
+        };
+        if bytes.len() > RG_STDOUT_CAP {
+            return Err(stopped("Search exceeded the 8 MiB rg output limit"));
+        }
+        // EOF is not exit. Keep checking the same deadline if a process
+        // closes stdout and keeps running. try_wait reaps on success.
+        loop {
+            budget.check()?;
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    running.0 = None;
+                    return Ok(matches!(status.code(), Some(0 | 1)).then_some(bytes));
+                }
+                Ok(None) => std::thread::sleep(POLL),
+                Err(_) => return Err(stopped("Could not wait for rg")),
+            }
+        }
+    })
 }
 
 struct FileHits {
@@ -161,26 +230,35 @@ struct FileHits {
     lines: Vec<(usize, String, bool)>,
 }
 
+// Skip rg's potentially huge submatch arrays rather than allocating a JSON
+// object tree for every occurrence on a single line.
+#[derive(serde::Deserialize)]
+struct Event {
+    #[serde(rename = "type")]
+    kind: String,
+    data: MatchData,
+}
+
+#[derive(serde::Deserialize)]
+struct MatchData {
+    path: TextField,
+    line_number: Option<u64>,
+    lines: Option<TextField>,
+}
+
+#[derive(serde::Deserialize)]
+struct TextField {
+    text: Option<String>,
+}
+
 fn consume_rg_line(line: &str, search_dir: &Path, parsed: &mut BTreeMap<PathBuf, FileHits>) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+    let Ok(Event { kind, data }) = serde_json::from_str(line) else {
         return;
     };
-    if value.get("type").and_then(Value::as_str) != Some("match") {
+    if kind != "match" {
         return;
     }
-    let data = match value.get("data") {
-        Some(data) => data,
-        None => return,
-    };
-    let path_text = data
-        .get("path")
-        .and_then(|p| p.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let path_text = data.path.text.unwrap_or_default();
     if path_text.is_empty() {
         return;
     }
@@ -193,12 +271,11 @@ fn consume_rg_line(line: &str, search_dir: &Path, parsed: &mut BTreeMap<PathBuf,
     if super::ignore_rules::is_sensitive_path(&path) {
         return;
     }
-    let line_no = data.get("line_number").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let line_no = data.line_number.unwrap_or(0) as usize;
     let text = data
-        .get("lines")
-        .and_then(|l| l.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
+        .lines
+        .and_then(|lines| lines.text)
+        .unwrap_or_default()
         .trim_end_matches('\n')
         .trim_end_matches('\r')
         .to_string();
@@ -217,8 +294,8 @@ fn consume_rg_line(line: &str, search_dir: &Path, parsed: &mut BTreeMap<PathBuf,
 fn build_result(
     req: SystemGrep<'_>,
     parsed: BTreeMap<PathBuf, FileHits>,
-    stdout_capped: bool,
-) -> Value {
+) -> Result<Value, ToolError> {
+    req.budget.check()?;
     let mut files: Vec<(PathBuf, FileHits)> = parsed.into_iter().collect();
     files.sort_by(|a, b| b.1.mtime.cmp(&a.1.mtime).then_with(|| a.0.cmp(&b.0)));
 
@@ -228,9 +305,10 @@ fn build_result(
     let mut total_matches = 0_usize;
     let mut clipped_lines = 0_usize;
     let mut bytes = 0_usize;
-    let mut truncated = stdout_capped;
+    let mut truncated = false;
 
     'files: for (path, file) in files {
+        req.budget.check()?;
         let shown = display_tool_path(req.root_kind, req.workspace_root, &path);
         let file_matches = file.lines.len();
         if file_matches == 0 {
@@ -239,6 +317,7 @@ fn build_result(
         match req.mode {
             "content" => {
                 for (line_no, text, clipped) in file.lines {
+                    req.budget.check()?;
                     if clipped {
                         clipped_lines += 1;
                     }
@@ -276,7 +355,8 @@ fn build_result(
         }
     }
 
-    grep_output(
+    req.budget.check()?;
+    Ok(grep_output(
         req.mode,
         hits,
         counts,
@@ -284,7 +364,7 @@ fn build_result(
         total_matches,
         clipped_lines,
         truncated,
-    )
+    ))
 }
 
 #[cfg(test)]

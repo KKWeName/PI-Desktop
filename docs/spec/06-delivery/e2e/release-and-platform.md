@@ -171,6 +171,10 @@
   `node scripts/e2e-tool-admission.mjs` against an isolated real host. Class,
   session, global, mutation, queue bounds, fairness, cancellation, and timeout
   are unit-covered by `tool_budget/tests.rs`; restart coverage remains pending.
+  Search contention: run a silent rg in one session and a new-file Write
+  in another. The search must report a retryable interruption, reap rg, and
+  release the lease. Check file contents through Read and verify idle budget.
+  Also cancel a search before the deadline and verify admission recovers.
 
 ## Release & Packaging
 

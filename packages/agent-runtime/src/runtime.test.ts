@@ -1808,6 +1808,101 @@ describe("DesktopAgentRuntime configuration matching", () => {
     await runtime.dispose();
   });
 
+  const admissionRejected = {
+    ok: false, isError: true, denied: false, errorCode: "HOST_OVERLOADED",
+    content: { code: "HOST_OVERLOADED", error: "host tool capacity did not become available in time" },
+  };
+
+  it.each([
+    { name: "Edit", args: { path: "a.ts", tag: "ABCD", ops: "bad ops" }, code: "EDIT_PARSE_FAILED" },
+    { name: "Bash", args: { command: "git apply change.diff" }, code: "TOOL_FAILED" },
+  ])("counts real $name failures across admission rejections without replaying calls", async ({ name, args, code }) => {
+    // Even overload-like tool output is a real failure without the Host envelope code.
+    const failed = { ...admissionRejected, errorCode: code };
+    const results = [failed, admissionRejected, admissionRejected, failed, failed];
+    let executions = 0;
+    const host = { call: vi.fn(async (method: string) =>
+      method === "tools.execute" ? results[executions++] : undefined) };
+    const runtime = createRuntime({ host });
+    const tool = runtimeTool(runtime, name);
+    try {
+      for (const [index, expected] of results.entries()) {
+        const result = await tool.execute(`call-${index}`, args);
+        expect(executions).toBe(index + 1);
+        expect(result).toMatchObject({ isError: true });
+        expect(result.terminate).toBe(index === 4 ? true : undefined);
+        expect(result.details).toEqual(expected.content);
+        const text = JSON.stringify(result.content);
+        if (expected === admissionRejected) {
+          expect(text).toMatch(/not admitted.*retry later/i);
+          expect(text).not.toMatch(/re-read|regenerate|use Edit|corrected payload/i);
+        } else {
+          expect(text).not.toMatch(/not admitted/i);
+        }
+      }
+    } finally { await runtime.dispose(); }
+  });
+
+  it("does not restore a spent Edit grace or clear a strike on an unadmitted Write", async () => {
+    const stale = { ok: false, isError: true, errorCode: "EDIT_TAG_MISMATCH", content: {} };
+    const results = [stale, stale, admissionRejected, stale, stale];
+    const host = { call: vi.fn(async (method: string) => method === "tools.execute" ? results.shift() : undefined) };
+    const runtime = createRuntime({ host });
+    const edit = runtimeTool(runtime, "Edit");
+    const args = { path: "a.ts", tag: "ABCD", ops: "PUT 1.=1:\n+x" };
+    try {
+      await edit.execute("grace", args);
+      await edit.execute("strike-1", args);
+      const write = await runtimeTool(runtime, "Write").execute("busy", { path: args.path, content: "x" });
+      expect(write).toMatchObject({ isError: true });
+      expect((await edit.execute("strike-2", args)).terminate).toBeUndefined();
+      expect((await edit.execute("strike-3", args)).terminate).toBe(true);
+    } finally { await runtime.dispose(); }
+  });
+
+  it("bounds Host rejections with a visible Host error and a fresh ticket per model call", async () => {
+    const onEvent = vi.fn();
+    const requests: AgentMessage[][] = [];
+    const tickets: string[] = [];
+    const host = { call: vi.fn(async (method: string, params: { toolCallId: string; fileBatchTicket: string }) => {
+      if (method === "project.instructions.resolve") return { entries: [] };
+      if (method === "tools.fileBatchCapabilities") return { version: 1, supported: true };
+      if (method === "tools.fileBatchRegister") return { ticket: `ticket-${params.toolCallId}` };
+      if (method === "tools.execute") {
+        tickets.push(params.fileBatchTicket);
+        return admissionRejected;
+      }
+      return { ok: true };
+    }) };
+    const runtime = createRuntime({ host, onEvent, projectPath: "/root" });
+    const batches = Array.from({ length: 6 }, (_, i) => [
+      toolCall(`edit-${i}`, "Edit", { path: "a.ts", tag: "ABCD", ops: "PUT 1.=1:\n+x" }),
+    ]);
+    Object.assign(runtime, { models: { streamSimple: scriptedStream(batches, requests) } });
+    try {
+      await runtime.prompt("Edit a.ts.");
+      expect(requests).toHaveLength(5);
+      expect(tickets).toEqual(batches.slice(0, 5).map(([call]) => `ticket-${call.id}`));
+      expect(toolResults(requests[1])).toEqual([
+        { id: "edit-0", isError: true, text: expect.stringMatching(/not admitted.*retry later/i) },
+      ]);
+      const events = onEvent.mock.calls.map(([envelope]) => envelope.event);
+      const error = expect.objectContaining({
+        code: "HOST_OVERLOADED", retriable: true, message: expect.stringMatching(/not admitted.*retry later/i),
+      });
+      expect(events).toContainEqual(expect.objectContaining({ type: "message_end", message: expect.objectContaining({ error }) }));
+      expect(events.filter((event) => event.type === "error")).toEqual([expect.objectContaining({ type: "error", error })]);
+      expect(JSON.stringify(events)).not.toContain("MUTATION_RETRY_BUDGET_EXHAUSTED");
+
+      // Only a new user prompt reopens the parent's admission budget.
+      onEvent.mockClear();
+      await runtime.prompt("Try again now.");
+      expect(tickets).toHaveLength(6);
+      expect(requests).toHaveLength(7);
+      expect(onEvent.mock.calls.some(([envelope]) => envelope.event.type === "error")).toBe(false);
+    } finally { await runtime.dispose(); }
+  });
+
   it("terminates a repeated Edit mismatch on the third failed attempt", async () => {
     const host = {
       call: vi
@@ -2248,7 +2343,7 @@ describe("DesktopAgentRuntime configuration matching", () => {
       agent: Agent;
       scopeDelegateTools: (tools: AgentTool[], definition: SubagentDefinition, owner: string) => AgentTool[];
       resetRunRecoveryState: () => void;
-      pendingMutationTermination?: unknown;
+      pendingToolTermination?: unknown;
     };
     const edit = internal.agent.state.tools.find((tool) => tool.name === "Edit")!;
     const definition: SubagentDefinition = {
@@ -2263,7 +2358,7 @@ describe("DesktopAgentRuntime configuration matching", () => {
       expect(await edit.execute("parent-1", args)).not.toHaveProperty("terminate", true);
       internal.resetRunRecoveryState();
       expect(await delegate.execute("child-3", args)).toHaveProperty("terminate", true);
-      expect(internal.pendingMutationTermination).toBeUndefined();
+      expect(internal.pendingToolTermination).toBeUndefined();
       expect(await edit.execute("parent-2", args)).not.toHaveProperty("terminate", true);
       expect(await edit.execute("parent-3", args)).not.toHaveProperty("terminate", true);
       expect(await edit.execute("parent-4", args)).toHaveProperty("terminate", true);

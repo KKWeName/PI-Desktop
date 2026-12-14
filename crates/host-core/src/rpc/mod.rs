@@ -4647,6 +4647,7 @@ async fn handle_request(
                     None
                 };
                 let mut admission_cancellation = cancellation_receiver.clone();
+                let admission_started = std::time::Instant::now();
                 let admitted = tokio::select! {
                     result = async {
                         if let Some(resources) = &file_resources {
@@ -4668,10 +4669,16 @@ async fn handle_request(
                 let tool_permit = match admitted {
                     Ok(permit) => Arc::new(permit),
                     Err(error) => {
+                        let usage = tool_budget.snapshot();
                         tracing::warn!(
                             tool = %p.tool_name,
                             session_id = %p.session_id,
                             error_code = error.code(),
+                            tool_call_id = %p.tool_call_id,
+                            initial_wait_reason = error.wait_reason(),
+                            admission_wait_ms = admission_started.elapsed().as_millis() as u64,
+                            active = usage.active, queued = usage.queued,
+                            reads = usage.reads, mutations = usage.mutations,
                             "tool admission rejected"
                         );
                         let mut result = json!({

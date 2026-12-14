@@ -22,6 +22,10 @@ pub const MAX_QUEUED_TOOLS: usize = 64;
 pub const TOOL_QUEUE_WAIT_MS: u64 = 30_000;
 const QUEUE_WAIT: Duration = Duration::from_millis(TOOL_QUEUE_WAIT_MS);
 
+// Local searches share read capacity but must leave room for interactive reads.
+const MAX_SEARCHES: usize = 4;
+const MAX_SEARCHES_PER_SESSION: usize = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolClass {
     Read,
@@ -44,13 +48,21 @@ impl ToolClass {
 #[derive(Debug)]
 pub enum AdmissionError {
     QueueFull { queue_depth: usize },
-    QueueWaitTimeout,
+    QueueWaitTimeout { initial_wait_reason: &'static str },
 }
 
 impl AdmissionError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::QueueFull { .. } | Self::QueueWaitTimeout => "HOST_OVERLOADED",
+            Self::QueueFull { .. } | Self::QueueWaitTimeout { .. } => "HOST_OVERLOADED",
+        }
+    }
+    pub fn wait_reason(&self) -> &'static str {
+        match self {
+            Self::QueueFull { .. } => "queue_full",
+            Self::QueueWaitTimeout {
+                initial_wait_reason,
+            } => initial_wait_reason,
         }
     }
 
@@ -59,7 +71,9 @@ impl AdmissionError {
             Self::QueueFull { queue_depth } => format!(
                 "host tool capacity is exhausted; bounded queue is full ({queue_depth} queued)"
             ),
-            Self::QueueWaitTimeout => "host tool capacity did not become available in time".into(),
+            Self::QueueWaitTimeout { .. } => {
+                "host tool capacity did not become available in time".into()
+            }
         }
     }
 }
@@ -69,6 +83,25 @@ pub struct ToolPermit {
     request: Request,
     pub wait_ms: u64,
     pub initial_wait_reason: &'static str,
+}
+
+impl ToolPermit {
+    /// Advisory only: the blocking search still owns its lease through cleanup.
+    /// Consult live waiters so cancelling a writer withdraws the request too.
+    pub(crate) fn search_yield_requested(&self) -> bool {
+        let Some(held) = &self.request.resources else {
+            return false;
+        };
+        self.request.local_search
+            && self.budget.lock().waiting.iter().any(|entry| {
+                !entry.granted
+                    && entry
+                        .request
+                        .resources
+                        .as_ref()
+                        .is_some_and(|r| r.exclusive && held.conflicts(r))
+            })
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +199,7 @@ pub struct ToolBudgetSnapshot {
 struct Request {
     session_id: String,
     class: ToolClass,
+    local_search: bool,
     /// Runs in a subagent's own worktree (ADR 0329), so holding the session
     /// for work in the session worktree does not need to stop it.
     own_worktree: bool,
@@ -189,6 +223,7 @@ impl Request {
 #[derive(Default)]
 struct SessionUsage {
     active: usize,
+    searches: usize,
     mutations: usize,
     conservative_mutations: usize,
     /// Of `active`, calls rooted in a subagent's own worktree.
@@ -207,6 +242,7 @@ struct WaitingRequest {
 #[derive(Default)]
 struct BudgetState {
     active: usize,
+    searches: usize,
     classes: [usize; 4],
     sessions: HashMap<String, SessionUsage>,
     waiting: VecDeque<WaitingRequest>,
@@ -266,6 +302,7 @@ impl BudgetState {
         }
         if self.active >= MAX_IN_FLIGHT_TOOLS
             || self.classes[request.class as usize] >= request.class.limit()
+            || (request.local_search && self.searches >= MAX_SEARCHES)
         {
             return false;
         }
@@ -277,6 +314,7 @@ impl BudgetState {
         }
         self.sessions.get(&request.session_id).is_none_or(|usage| {
             usage.active < MAX_IN_FLIGHT_PER_SESSION
+                && (!request.local_search || usage.searches < MAX_SEARCHES_PER_SESSION)
                 && (request.class != ToolClass::Mutation
                     || if request.coordinated_mutation() {
                         usage.conservative_mutations == 0
@@ -298,6 +336,10 @@ impl BudgetState {
         self.classes[request.class as usize] += 1;
         let usage = self.sessions.entry(request.session_id.clone()).or_default();
         usage.active += 1;
+        if request.local_search {
+            self.searches += 1;
+            usage.searches += 1;
+        }
         if request.class == ToolClass::Mutation {
             usage.mutations += 1;
             if !request.coordinated_mutation() {
@@ -329,6 +371,10 @@ impl BudgetState {
             .get_mut(&request.session_id)
             .expect("admitted tool owns session capacity");
         usage.active -= 1;
+        if request.local_search {
+            self.searches -= 1;
+            usage.searches -= 1;
+        }
         if request.class == ToolClass::Mutation {
             usage.mutations -= 1;
             if !request.coordinated_mutation() {
@@ -528,6 +574,7 @@ impl ToolBudget {
             Request {
                 session_id: session.into(),
                 class: ToolClass::from_name(name),
+                local_search: matches!(name, "Grep" | "Glob"),
                 own_worktree,
                 resources: Some(resources),
                 ticket,
@@ -575,6 +622,7 @@ impl ToolBudget {
         let request = Request {
             session_id: session_id.to_string(),
             class: ToolClass::from_name(tool_name),
+            local_search: false,
             own_worktree,
             resources: None,
             ticket: None,
@@ -588,7 +636,7 @@ impl ToolBudget {
         wait: Duration,
     ) -> Result<ToolPermit, AdmissionError> {
         let ready = Arc::new(Notify::new());
-        let guard = {
+        let (guard, initial_wait_reason) = {
             let mut state = self.lock();
             if state.can_admit(&request) && state.can_pass_waiters(&request, state.waiting.len()) {
                 state.reserve(&request);
@@ -615,14 +663,19 @@ impl ToolBudget {
                 queued_at: Instant::now(),
                 initial_wait_reason,
             });
-            QueueGuard {
-                budget: self.clone(),
-                id: Some(id),
-            }
+            (
+                QueueGuard {
+                    budget: self.clone(),
+                    id: Some(id),
+                },
+                initial_wait_reason,
+            )
         };
         match tokio::time::timeout(wait, ready.notified()).await {
             Ok(()) => Ok(guard.into_permit()),
-            Err(_) => Err(AdmissionError::QueueWaitTimeout),
+            Err(_) => Err(AdmissionError::QueueWaitTimeout {
+                initial_wait_reason,
+            }),
         }
     }
 

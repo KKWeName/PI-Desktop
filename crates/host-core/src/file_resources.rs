@@ -64,11 +64,23 @@ impl FileResources {
         };
         // Namespace changes and session registers conservatively fence all file
         // tools, including paths approved outside the workspace.
-        if matches!(name, "Glob" | "Grep") || (name == "Edit" && structural_edit(args)) {
+        if name == "Glob" || (name == "Edit" && structural_edit(args)) {
             return Self::fence(exclusive);
         }
         let Some(path) = args.get("path").and_then(Value::as_str) else {
             return Self::fence(exclusive);
+        };
+        // Match search_root exactly. Only a pinned regular file can narrow a
+        // Grep claim. Directories, aliases of unknown identity and unscoped
+        // searches still fence the domain; disjoint path strings prove nothing.
+        let path = if name == "Grep" {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Self::fence(false);
+            }
+            trimmed
+        } else {
+            path
         };
         let Ok((address, _)) = resolve_tool_path_with_external(root, roots, path, external) else {
             // Execution still reports the original permission/path/I/O failure.
