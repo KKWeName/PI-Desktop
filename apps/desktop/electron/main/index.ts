@@ -250,7 +250,9 @@ const updater = new AppUpdaterController({
   logger,
   send: sendToRenderer,
   currentVersion: APP_VERSION,
-  isPackaged: !isDevelopmentBuild,
+  // Independent Windows fixes must not consume the upstream installer feed,
+  // even if the shared profile previously selected automatic updates.
+  isPackaged: !isDevelopmentBuild && !(process.platform === "win32" && APP_VERSION.includes("-fix.")),
   getLocale: () => mainState.updaterLocale,
   readUpdateSettings: async () => {
     const host = getHost();

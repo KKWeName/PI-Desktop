@@ -1,0 +1,83 @@
+name: Windows standalone fix
+
+on:
+  push:
+    branches: [fix/search-admission]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-fix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    if: github.repository == 'KKWeName/PI-Desktop' && github.ref == 'refs/heads/fix/search-admission'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Validate fix version
+        id: meta
+        shell: pwsh
+        run: |
+          $v = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($v -notmatch '^\d+\.\d+\.\d+-fix\.\d+$') { throw 'Expected a fix prerelease' }
+          if (!(Select-String packages/shared/src/protocol.ts -SimpleMatch "APP_VERSION = `"$v`"")) { throw 'About version mismatch' }
+          "name=PI-Desktop-$v-windows-x64" >> $env:GITHUB_OUTPUT
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter '@pi-desktop/desktop^...' --fail-if-no-match build
+      - run: cargo build --locked --release -p host-core
+      - run: pnpm --filter '@pi-desktop/agent-runtime' bundle
+      - run: pnpm --filter '@pi-desktop/desktop' build
+      - name: Package x64 without an installer or automatic publishing
+        working-directory: apps/desktop
+        run: pnpm exec electron-builder --win dir --x64 --publish never -c.extraMetadata.piDistribution=zip
+      - name: Verify packaged components and cross-session admission
+        shell: pwsh
+        run: |
+          $dir = Resolve-Path apps/desktop/release/win-unpacked
+          $env:PI_DESKTOP_HOST_BIN = "$dir/resources/bin/pi-desktop-host-core.exe"
+          foreach ($file in 'PI-Desktop.exe','resources/app.asar','resources/agent-runtime/sidecar.js','resources/bin/pi-desktop-host-core.exe') {
+            if (!(Test-Path "$dir/$file" -PathType Leaf)) { throw "Missing $file" }
+          }
+          if ((Get-FileHash $env:PI_DESKTOP_HOST_BIN).Hash -ne (Get-FileHash target/release/pi-desktop-host-core.exe).Hash) { throw 'Host mismatch' }
+          node scripts/e2e-search-admission.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/e2e-tool-admission.mjs
+      - name: Archive only the standalone application
+        shell: pwsh
+        run: |
+          $dir = Resolve-Path apps/desktop/release/win-unpacked
+          $bad = Get-ChildItem $dir -Force -Recurse -File | Where-Object { $_.Name -match '^(\.env($|\.)|\.npmrc$|\.gitconfig$|pi\.sqlite|id_rsa$)|\.(pfx|p12|key|log)$' }
+          if ($bad) { throw 'Unexpected private or build-only file in output' }
+          $zip = '${{ steps.meta.outputs.name }}.zip'
+          7z a -tzip -mx=5 $zip "$dir\*" -bso0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+          "SHA-256: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.meta.outputs.name }}
+          path: |
+            ${{ steps.meta.outputs.name }}.zip
+            ${{ steps.meta.outputs.name }}.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
