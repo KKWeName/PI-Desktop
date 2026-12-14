@@ -34,12 +34,15 @@ jobs:
           toolchain: stable
       - name: Validate fix version
         id: meta
-        shell: pwsh
+        shell: bash
         run: |
-          $v = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
-          if ($v -notmatch '^\d+\.\d+\.\d+-fix\.\d+$') { throw 'Expected a fix prerelease' }
-          if (!(Select-String packages/shared/src/protocol.ts -SimpleMatch "APP_VERSION = `"$v`"")) { throw 'About version mismatch' }
-          "name=PI-Desktop-$v-windows-x64" >> $env:GITHUB_OUTPUT
+          node --input-type=module - <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          const v = JSON.parse(readFileSync('apps/desktop/package.json', 'utf8')).version;
+          if (!/^\d+\.\d+\.\d+-fix\.\d+$/.test(v)) throw Error('Expected a fix prerelease');
+          if (!readFileSync('packages/shared/src/protocol.ts', 'utf8').includes(`APP_VERSION = "${v}"`)) throw Error('About version mismatch');
+          appendFileSync(process.env.GITHUB_OUTPUT, `name=PI-Desktop-${v}-windows-x64\n`);
+          NODE
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter '@pi-desktop/desktop^...' --fail-if-no-match build
       - run: cargo build --locked --release -p host-core
